@@ -58,6 +58,8 @@ static bool add_padded_bytes(size_t *total, size_t count, size_t unit,
 
 void nanorq_core_init(void) {
 #ifdef USE_C11_ATOMIC
+  if (atomic_load_explicit(&nanorq_oblas_state, memory_order_acquire) == 2)
+    return;
   unsigned expected = 0;
   if (atomic_compare_exchange_strong_explicit(&nanorq_oblas_state, &expected, 1,
                                               memory_order_acq_rel,
@@ -70,6 +72,7 @@ void nanorq_core_init(void) {
   }
   while (atomic_load_explicit(&nanorq_oblas_state, memory_order_acquire) != 2) {
   }
+
 #else
   if (nanorq_oblas_state == 0){
     oblas_get_impl(&nanorq_oblas); // call this one time
@@ -82,22 +85,30 @@ void nanorq_core_init(void) {
  * T: size of each symbol in bytes (should be aligned to Al)
  * K: number of symbols per block
  */
-bool nanorq_core_encoder_new(u32 K, u32 overhead, nanorq_core *rq) {
+static bool init_core_params(u32 K, u32 overhead, bool gf2_only,
+                             nanorq_core *rq) {
   if (!rq)
     return false;
   if (K < 1 || K > K_max)
     return false;
-  rq->P = params_init(K);
-  if (overhead > UINT32_MAX - rq->P.L)
+  params P = gf2_only ? params_init_gf2(K) : params_init(K);
+  if (overhead > UINT32_MAX - P.L)
     return false;
-  uint64_t rows = (uint64_t)rq->P.L + overhead;
-  uint64_t u_stride = DC(rq->P.L, 32);
+  uint64_t rows = (uint64_t)P.L + overhead;
+  uint64_t u_stride = DC(P.L, 32);
   if (rows * u_stride > UINT32_MAX)
     return false;
-  rq->overhead = overhead;
-  rq->W.u = 0; /* active width unset until prepare or patch */
+  *rq = (nanorq_core){.P = P, .overhead = overhead};
   nanorq_core_init();
   return true;
+}
+
+bool nanorq_core_encoder_new(u32 K, u32 overhead, nanorq_core *rq) {
+  return init_core_params(K, overhead, false, rq);
+}
+
+bool nanorq_core_encoder_new_gf2(u32 K, u32 overhead, nanorq_core *rq) {
+  return init_core_params(K, overhead, true, rq);
 }
 
 uint32_t nanorq_core_recommended_stride(uint32_t T) {
@@ -106,12 +117,13 @@ uint32_t nanorq_core_recommended_stride(uint32_t T) {
   if (align == 0 || T > UINT32_MAX - (align - 1))
     return 0;
   uint32_t padded = ALIGN_VAL(T, align);
-  /* avoid cache-line aliasing: if padded is an exact multiple of 64, add one
-   * alignment unit */
-  if (padded % 64 == 0) {
-    if (padded > UINT32_MAX - align)
+  /* pad past 2 KiB multiples to avoid L1D cache-set aliasing while preserving
+   * 64-byte cache-line alignment */
+  if (padded >= 2048U && (padded & 2047U) == 0) {
+    uint32_t step = align >= 64U ? align : 64U;
+    if (padded > UINT32_MAX - step)
       return 0;
-    padded += align;
+    padded += step;
   }
   return padded;
 }
@@ -122,7 +134,7 @@ void nanorq_core_place_symbol(nanorq_core *rq, uint8_t *D, uint32_t stride,
   uint32_t SH = nanorq_core_get_pc_genc_offset(rq);
   if (esi > UINT32_MAX - SH || SH + esi >= nanorq_core_get_pc_rows(rq))
     return;
-  uint8_t *dst = D + (SH + esi) * stride;
+  uint8_t *dst = D + ((size_t)SH + esi) * stride;
   memcpy(dst, src, T);
 }
 size_t nanorq_core_calculate_prepare_memory(nanorq_core *rq) {
@@ -300,15 +312,21 @@ static size_t calculate_work_memory(nanorq_core *rq, u32 max_u) {
   /* field maps */
   if (!add_padded_bytes(&mem, rows, sizeof(u32), 2))
     return 0;
-  /* UL */
-  if (!add_padded_bytes(&mem, 2U * P->H, (size_t)u_stride * 32, 1))
-    return 0;
-  /* HDPC */
-  if (!add_padded_bytes(&mem, P->H, (P->Kprime + P->S + 31U) & ~31U, 1))
-    return 0;
-  /* add w->a to bump allocator */
-  if (!add_padded_bytes(&mem, P->Kprime + P->S, 1, 1))
-    return 0;
+  if (P->H > 0) {
+    /* UL */
+    if (!add_padded_bytes(&mem, 2U * P->H, (size_t)u_stride * 32, 1))
+      return 0;
+    /* HDPC */
+    if (!add_padded_bytes(&mem, P->H, (P->Kprime + P->S + 31U) & ~31U, 1))
+      return 0;
+    /* add w->a to bump allocator */
+    if (!add_padded_bytes(&mem, P->Kprime + P->S, 1, 1))
+      return 0;
+  } else {
+    /* initial arena alignment slack */
+    if (!add_bytes(&mem, 1, get_align_size()))
+      return 0;
+  }
   return (size_t)mem;
 }
 
@@ -342,15 +360,20 @@ static bool assign_work_memory(nanorq_core *rq, u8 *mem, size_t len) {
   if (!u32_vec_init(&W->F.type, a, W->rows, W->rows, 0))
     return false;
 
-  u32 u_aligned = u_stride * 32;
-  tmp = 2 * P->H * u_aligned;
-  if (!u8_vec_init(&W->UL, a, tmp, tmp, u_aligned))
-    return false;
+  if (P->H > 0) {
+    u32 u_aligned = u_stride * 32;
+    tmp = 2 * P->H * u_aligned;
+    if (!u8_vec_init(&W->UL, a, tmp, tmp, u_aligned))
+      return false;
 
-  u32 k_aligned = (P->Kprime + P->S + 31) & ~31;
-  tmp = P->H * k_aligned;
-  if (!u8_vec_init(&W->HDPC, a, tmp, tmp, k_aligned))
-    return false;
+    u32 k_aligned = (P->Kprime + P->S + 31) & ~31;
+    tmp = P->H * k_aligned;
+    if (!u8_vec_init(&W->HDPC, a, tmp, tmp, k_aligned))
+      return false;
+  } else {
+    W->UL = (u8_vec){0};
+    W->HDPC = (u8_vec){0};
+  }
   return true;
 }
 

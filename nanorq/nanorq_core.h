@@ -18,6 +18,12 @@ void nanorq_core_init(void);
 /* returns a new encoder configured with given parameters */
 bool nanorq_core_encoder_new(uint32_t K, uint32_t overhead, nanorq_core *rq);
 
+/* XOR-only profile (H=0). Both peers must select this constructor to exchange
+ * its non-RFC repair symbols. Use the initialized core to size its arenas. */
+#define NANORQ_HAS_GF2_MODE 1
+bool nanorq_core_encoder_new_gf2(uint32_t K, uint32_t overhead,
+                                 nanorq_core *rq);
+
 /* return the amount of memory required for preconditioning */
 size_t nanorq_core_calculate_prepare_memory(nanorq_core *rq);
 
@@ -43,14 +49,14 @@ size_t nanorq_core_calculate_work_memory(nanorq_core *rq);
 /* exact workspace bound after prepare or patch */
 size_t nanorq_core_calculate_prepared_work_memory(nanorq_core *rq);
 
-/* precalculate rq matrix inversion */
+/* precalculate rq matrix inversion; work_mem may be freed after this call */
 bool nanorq_core_precalculate(nanorq_core *rq, uint8_t *work_mem,
                               size_t wm_len);
 
 /* recommended row stride for t, accounting for simd and cache-line aliasing. */
 uint32_t nanorq_core_recommended_stride(uint32_t T);
 
-/* memory requirements for k, overhead, and stride. */
+/* memory requirements for the default RFC 6330 profile. */
 struct nanorq_core_mem_reqs {
   size_t prepare_bytes;
   size_t work_bytes;
@@ -116,7 +122,7 @@ static inline uint8_t *nanorq_core_get_symbol_ptr(nanorq_core *rq, uint8_t *D,
                                                   uint32_t stride,
                                                   uint32_t row) {
   uint32_t SH = nanorq_core_get_pc_genc_offset(rq);
-  return D + (SH + row) * stride;
+  return D + ((size_t)SH + row) * stride;
 }
 
 #endif
